@@ -1,0 +1,403 @@
+import SwiftUI
+import AppKit
+
+extension Group {
+    var icon: String {
+        switch self {
+        case .cache: return "square.3.layers.3d"
+        case .modules: return "shippingbox"
+        case .temp: return "doc.on.doc"
+        case .containers: return "cube"
+        }
+    }
+    var hue: Color {
+        switch self {
+        case .cache: return .indigo
+        case .modules: return .teal
+        case .temp: return .orange
+        case .containers: return .blue
+        }
+    }
+    func explanation(_ settings: Options) -> String {
+        switch self {
+        case .cache: return "Local Docker cache unused for \(settings.dockerDays)+ days. Rebuilding can take longer."
+        case .modules: return "Project and dependency age checks passed for \(settings.nodeDays) days. Reinstall before running."
+        case .containers: return "Exited \(settings.dockerDays)+ days ago. Removing a container discards its writable layer."
+        case .temp: return "Your temporary files with no detected changes for \(settings.tempDays)+ days."
+        }
+    }
+}
+final class Model: ObservableObject {
+    @Published var opts = Options()
+    @Published var report = Report()
+    @Published var status = ""
+    @Published var selected = Set<String>()
+    @Published var filter: Group?
+    @Published var outcome: Outcome?
+    var busy: Bool { !status.isEmpty }
+    var choices: [Item] { report.items.filter { selected.contains($0.id) } }
+
+    init() {
+        let d = UserDefaults.standard
+        if let roots = d.stringArray(forKey: "roots") { opts.roots = roots }
+        for (key, kp) in [("nodeDays",\Options.nodeDays),("tempDays",\Options.tempDays),("dockerDays",\Options.dockerDays)] {
+            let val = d.integer(forKey: key)
+            if [1,7,14,30,60,90,180].contains(val) { opts[keyPath:kp] = val }
+        }
+    }
+    func save(_ options: Options) {
+        opts = options
+        let d = UserDefaults.standard
+        d.set(opts.roots,forKey: "roots")
+        d.set(opts.nodeDays,forKey: "nodeDays")
+        d.set(opts.tempDays,forKey: "tempDays")
+        d.set(opts.dockerDays,forKey: "dockerDays")
+        refresh()
+    }
+    func refresh(removing chosen: [Item] = []) {
+        guard !busy else { return }
+        let settings = opts
+        selected.removeAll()
+        outcome = nil
+        status = chosen.isEmpty ? "Starting scan…" : "Verifying selection…"
+        let update: Progress = { message in DispatchQueue.main.async { self.status = message } }
+        DispatchQueue.global(qos:.userInitiated).async {
+            let result = chosen.isEmpty ? nil : clean(chosen,options:settings,progress:update)
+            let data = scan(settings,progress:update)
+            DispatchQueue.main.async {
+                self.report = data
+                self.status = ""
+                self.outcome = result
+            }
+        }
+    }
+}
+
+struct Badge: View {
+    let group: Group
+    var body: some View {
+        Image(systemName: group.icon).font(.system(size: 17, weight: .medium))
+            .foregroundStyle(group.hue).frame(width: 34,height: 34)
+            .background(group.hue.opacity(0.11),in: RoundedRectangle(cornerRadius: 9))
+    }
+}
+struct CandidateRow: View {
+    let item: Item
+    @Binding var checked: Bool
+    var body: some View {
+        HStack(spacing: 12) {
+            Toggle(isOn:$checked) {
+                VStack(alignment:.leading, spacing:4) {
+                    Text(verbatim:item.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim:item.detail).font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }.padding(.leading,4).frame(maxWidth:.infinity,alignment:.leading)
+            }.toggleStyle(.checkbox)
+            if item.file != nil {
+                Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:item.key)]) }
+                    label: { Image(systemName:"folder").foregroundStyle(.secondary) }
+                    .buttonStyle(.plain).help("Show in Finder")
+            }
+            if item.group != .cache {
+                Text("\(item.age)d").foregroundStyle(.secondary).monospacedDigit()
+                    .help(item.group == .containers ? "Time since exit" : "Time since the last modification in this item")
+            }
+            Text(human(item.size)).fontWeight(.medium).monospacedDigit().frame(minWidth:84,alignment:.trailing)
+        }
+        .padding(.horizontal,14).padding(.vertical,11).contentShape(Rectangle())
+        .background(checked ? Color.accentColor.opacity(0.07) : .clear)
+        .help(item.title + "\n" + item.detail)
+    }
+}
+struct OptionsView: View {
+    @Environment(\.dismiss) var dismiss
+    @State var edited: Options
+    let save: (Options) -> Void
+    func age(_ label: String, _ value: Binding<Int>) -> some View {
+        Picker(label,selection:value) {
+            ForEach([1,7,14,30,60,90,180],id:\.self) { d in Text(d == 1 ? "1 day" : "\(d) days").tag(d) }
+        }.frame(width: 225, alignment:.trailing)
+    }
+    func addFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add"
+        if panel.runModal() == .OK {
+            for url in panel.urls {
+                var path = url.resolvingSymlinksInPath().path
+                if path.hasPrefix("/tmp/") || path.hasPrefix("/var/") { path = "/private" + path }
+                if path != "/", !edited.roots.contains(path) { edited.roots.append(path) }
+            }
+        }
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:16) {
+            Text("Scan settings").font(.title2.bold())
+            Text("Minimum age").font(.headline)
+            HStack { Text("Node modules"); Spacer(); age("",$edited.nodeDays).labelsHidden() }
+            HStack { Text("Temporary files"); Spacer(); age("",$edited.tempDays).labelsHidden() }
+            HStack { Text("Exited containers and build cache"); Spacer(); age("",$edited.dockerDays).labelsHidden() }
+            Divider()
+            HStack {
+                Text("Project folders").font(.headline)
+                Spacer()
+                Button("Add folder…", action:addFolder)
+            }
+            Text("Only node_modules next to a package.json are eligible. Add an empty .devsweep-keep file to a project to exclude it.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            List(edited.roots,id:\.self) { root in
+                HStack {
+                    Label(shortPath(root),systemImage:"folder").lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button { edited.roots.removeAll{ $0 == root } } label: { Image(systemName:"minus.circle") }
+                        .buttonStyle(.borderless).help("Stop scanning this folder")
+                }
+            }.frame(height:130).border(.quaternary)
+            HStack {
+                Button("Restore defaults") { edited = Options() }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save and rescan") { dismiss(); save(edited) }.keyboardShortcut(.defaultAction)
+            }
+        }.padding(24).frame(width:525)
+    }
+}
+struct ReviewView: View {
+    @Environment(\.dismiss) var dismiss
+    let items: [Item]
+    let settings: Options
+    let remove: ([Item]) -> Void
+    var groups: Set<Group> { Set(items.map(\.group)) }
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Label("Review removal",systemImage:"exclamationmark.triangle.fill").font(.title2.bold()).foregroundStyle(.primary)
+            Text("\(items.count) selected · approximately \(human(items.bytes))").font(.headline)
+            List(items) { item in
+                HStack(spacing:10) {
+                    Badge(group:item.group)
+                    VStack(alignment:.leading,spacing:2) {
+                        Text(verbatim:item.title).fontWeight(.medium)
+                        Text(verbatim:item.detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                    }
+                    Spacer()
+                    Text(human(item.size)).monospacedDigit()
+                }.padding(.vertical,3)
+            }.frame(height:min(245,CGFloat(items.count)*68+18)).border(.quaternary)
+            VStack(alignment:.leading,spacing:8) {
+                Text("Removal is permanent. Items will bypass the Trash.").fontWeight(.semibold)
+                if groups.contains(.containers) {
+                    Text("Selected containers lose their writable data and configuration. Docker volumes and images stay in place.")
+                }
+                if groups.contains(.cache) {
+                    Text("Docker will prune eligible build cache unused for at least \(settings.dockerDays) days at cleanup time. The next build may be slower.")
+                }
+                if groups.contains(.modules) {
+                    Text("Reinstall project dependencies before use. Any local edits inside node_modules will be lost.")
+                }
+                if groups.contains(.temp) { Text("Check that you no longer need the selected temporary files.") }
+            }.fixedSize(horizontal:false,vertical:true)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Remove permanently",role:.destructive) { dismiss(); remove(items) }
+                    .buttonStyle(.borderedProminent).tint(.red)
+            }
+        }.padding(24).frame(width:550)
+    }
+}
+
+struct Dashboard: View {
+    @ObservedObject var model: Model
+    @State var showOptions = false
+    @State var showReview = false
+    @State var showIssues = false
+    private let inset: CGFloat = 24
+
+    func entry(_ group: Group?) -> some View {
+        let active = model.filter == group
+        let size = group.map { model.report.group($0).bytes } ?? model.report.items.bytes
+        return Button {
+            model.filter = group
+        } label: {
+            HStack(spacing:9) {
+                Image(systemName:group?.icon ?? "square.grid.2x2")
+                    .font(.system(size:15,weight:.medium)).frame(width:20)
+                    .foregroundStyle(active ? Color.white : (group?.hue ?? .accentColor))
+                Text(group?.rawValue ?? "All items").fontWeight(active ? .semibold : .regular)
+                Spacer(minLength:3)
+                Text(human(size)).font(.caption).monospacedDigit()
+                    .foregroundStyle(active ? .white.opacity(0.86) : Color.secondary)
+            }
+            .padding(.horizontal,10).frame(height:36)
+            .foregroundStyle(active ? Color.white : .primary)
+            .background(active ? Color.accentColor : .clear,in:RoundedRectangle(cornerRadius:8))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+    var sidebar: some View {
+        VStack(alignment:.leading,spacing:5) {
+            HStack(spacing:10) {
+                Image(systemName:"externaldrive.fill").foregroundStyle(.white)
+                    .font(.system(size:18)).frame(width:34,height:34)
+                    .background(LinearGradient(colors:[.teal,.blue],startPoint:.topLeading,endPoint:.bottomTrailing),
+                                in:RoundedRectangle(cornerRadius:10))
+                Text("Dev Sweep").font(.system(size:19,weight:.semibold,design:.rounded))
+            }.padding(.leading,8).padding(.bottom,23)
+            entry(nil)
+            Text("Categories").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .padding(.leading,11).padding(.top,15).padding(.bottom,3)
+            ForEach(Group.allCases) { kind in entry(kind) }
+            Spacer()
+            VStack(alignment:.leading,spacing:5) {
+                Label("Mac storage",systemImage:"internaldrive").foregroundStyle(.secondary).font(.callout)
+                Text(human(model.report.free) + " free").font(.headline).monospacedDigit()
+            }.padding(.horizontal,10).padding(.bottom,12)
+            Divider()
+            Button { showOptions = true } label: {
+                Label("Scan settings…",systemImage:"slider.horizontal.3")
+                    .frame(maxWidth:.infinity,alignment:.leading).padding(10).contentShape(Rectangle())
+            }.buttonStyle(.plain).keyboardShortcut(",",modifiers:.command).disabled(model.busy)
+        }.padding(.horizontal,13).padding(.top,22).padding(.bottom,9).frame(width:235)
+        .background(.thinMaterial)
+    }
+    var header: some View {
+        let items = model.filter.map { model.report.group($0) } ?? model.report.items
+        return HStack {
+            VStack(alignment:.leading,spacing:6) {
+                Text(model.filter?.rawValue ?? "Storage review").font(.system(size:25,weight:.semibold))
+                if model.busy {
+                    Text(model.status).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                } else {
+                    Text("\(items.count) \(items.count == 1 ? "item" : "items") · \(human(items.bytes)) estimated")
+                        .foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            Spacer()
+            Button { model.refresh() } label: { Label("Rescan",systemImage:"arrow.clockwise") }
+                .keyboardShortcut("r",modifiers:.command).disabled(model.busy)
+        }.padding(inset)
+    }
+
+    @ViewBuilder func section(_ kind: Group) -> some View {
+        let items = model.report.group(kind)
+        if !items.isEmpty {
+            VStack(alignment:.leading,spacing:11) {
+                HStack(spacing:10) {
+                    Badge(group:kind)
+                    VStack(alignment:.leading,spacing:3) {
+                        HStack {
+                            Text(kind.rawValue).font(.headline)
+                            Spacer()
+                            Text(human(items.bytes)).font(.callout.bold()).monospacedDigit()
+                        }
+                        Text(kind.explanation(model.opts)).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
+                }
+                LazyVStack(spacing:0) {
+                    ForEach(items) { item in
+                        if item.id != items.first?.id { Divider().padding(.leading,15) }
+                        CandidateRow(item:item,checked:Binding(get:{ model.selected.contains(item.id) },set:{ on in
+                            if on { model.selected.insert(item.id) } else { model.selected.remove(item.id) }
+                        }))
+                    }
+                }.background(Color(nsColor:.controlBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius:10))
+                    .overlay(RoundedRectangle(cornerRadius:10).stroke(Color.secondary.opacity(0.2)))
+            }
+        }
+    }
+    var warnings: [String] { (model.outcome?.issues ?? []) + model.report.notes }
+    var results: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment:.leading,spacing:24) {
+                    Color.clear.frame(height:0).id("top").padding(.bottom,-24)
+                    if let result = model.outcome {
+                        Label(result.summary,systemImage:result.issues.isEmpty ? "checkmark.circle.fill" : "info.circle")
+                            .foregroundStyle(result.issues.isEmpty ? Color.green : Color.primary).fontWeight(.medium)
+                    }
+                    if !warnings.isEmpty {
+                        Button { showIssues = true } label: {
+                            Label(warnings.count == 1 ? warnings[0] : "Some items could not be checked or removed. View details…",
+                                  systemImage:"exclamationmark.triangle")
+                            .multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true)
+                        }.buttonStyle(.link)
+                    }
+                    if (model.filter.map { model.report.group($0) } ?? model.report.items).isEmpty {
+                        VStack(spacing:10) {
+                            Image(systemName:"tray").font(.system(size:30)).foregroundStyle(.secondary)
+                            Text("No items to review").font(.title3.weight(.medium))
+                            Text(model.filter?.explanation(model.opts) ?? "No eligible items were found with these settings.")
+                                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            Button("Scan settings…") { showOptions = true }.padding(.top,5)
+                        }.frame(maxWidth:.infinity).padding(.vertical,55)
+                    } else {
+                        ForEach(Group.allCases) { kind in
+                            if model.filter == nil || model.filter == kind { section(kind) }
+                        }
+                    }
+                }.padding(.horizontal,inset).padding(.vertical,20)
+            }.onChange(of:model.filter) { _ in proxy.scrollTo("top",anchor:.top) }
+        }
+    }
+    var footer: some View {
+        HStack {
+            let chosen = model.choices
+            VStack(alignment:.leading,spacing:3) {
+                Text(chosen.isEmpty ? "Nothing selected" : "\(chosen.count) selected · \(human(chosen.bytes))")
+                    .fontWeight(.semibold).monospacedDigit()
+                Text("Docker images and volumes stay in place.").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if !chosen.isEmpty { Button("Clear selection") { model.selected.removeAll() }.buttonStyle(.plain) }
+            Button("Review…") { showReview = true }
+                .buttonStyle(.borderedProminent).controlSize(.large).disabled(chosen.isEmpty || model.busy)
+        }.padding(.horizontal,inset).padding(.vertical,15)
+    }
+    var body: some View {
+        HStack(spacing:0) {
+            sidebar
+            Divider()
+            VStack(spacing:0) {
+                header
+                Divider()
+                if model.busy {
+                    VStack(spacing:15) {
+                        ProgressView().controlSize(.regular)
+                        Text(model.status).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                    }.frame(maxWidth:.infinity,maxHeight:.infinity).padding(24)
+                } else { results }
+                Divider()
+                footer
+            }.background(Color(nsColor:.windowBackgroundColor))
+        }.frame(minWidth:820,minHeight:535)
+            .sheet(isPresented:$showOptions) { OptionsView(edited:model.opts,save:model.save) }
+            .sheet(isPresented:$showReview) {
+                ReviewView(items:model.choices,settings:model.opts) { model.refresh(removing:$0) }
+            }
+            .sheet(isPresented:$showIssues) {
+                VStack(alignment:.leading,spacing:16) {
+                    Text("Scan and cleanup details").font(.headline)
+                    ScrollView { Text(warnings.joined(separator:"\n\n")).textSelection(.enabled) }
+                    HStack { Spacer(); Button("Done") { showIssues = false }.keyboardShortcut(.defaultAction) }
+                }.padding(24).frame(width:460,height:280)
+            }
+    }
+}
+
+@main
+struct DevSweep: App {
+    @StateObject private var model = Model()
+    init() {
+        guard getuid() != 0 else { print("Run Dev Sweep as your normal macOS user."); exit(1) }
+        if CommandLine.arguments.contains("--scan") { printReport(scan(Options())); exit(0) }
+    }
+    var body: some Scene {
+        Window("Dev Sweep",id:"review") {
+            Dashboard(model:model).onAppear { model.refresh() }
+        }.defaultSize(width:960,height:665)
+    }
+}
