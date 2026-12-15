@@ -154,6 +154,7 @@ func dockerFixtures() throws {
 do {
     try fixtures()
     try systemFixtures()
+    try developerFixtures()
     try dockerFixtures()
     print("\(checks) checks passed")
 } catch { print("Error: \(error)"); exit(1) }

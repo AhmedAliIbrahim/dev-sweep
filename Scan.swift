@@ -52,14 +52,18 @@ func clean(_ selected: [Item], options: Options, progress: Progress) -> Outcome 
     let engine = Docker()
     // Check files first so an extended cache prune cannot stale the open-file list.
     let files = selected.filter { $0.group == .modules || $0.group == .temp || $0.group == .system }
+    let developer = selected.filter { $0.group == .developer }
     let containers = selected.filter { $0.group == .containers }
     let cache = selected.filter { $0.group == .cache }
     var lastCheck = Date.distantPast
     var busy = Busy()
-    for item in files + cache + containers {
+    for item in files + developer + cache + containers {
         progress("Rechecking " + item.title + "…")
         do {
             switch item.group {
+            case .developer:
+                try DeveloperLocations.live.erase(item, busy:Busy.read)
+                result.local += item.size
             case .cache, .containers:
                 result.docker += try engine.remove(item, days: options.dockerDays)
             case .temp, .modules, .system:
@@ -81,6 +85,7 @@ func printReport(_ report: Report) {
     print("Dev Sweep   ·   Read-only scan   ·   " + human(report.free) + " available")
     for group in Group.allCases {
         let rows = report.group(group)
+        if group == .developer && rows.isEmpty && report.usage.isEmpty { continue }
         print("\n\(group.rawValue)   \(rows.count) items   \(human(rows.bytes)) estimated")
         for row in rows {
             let prefix = row.system.map { $0.label + "  " } ?? ""
@@ -88,6 +93,19 @@ func printReport(_ report: Report) {
             print("  \(human(row.size))  \(row.age)d  \(label.debugDescription)")
         }
     }
+    if !report.usage.isEmpty {
+        print("\nStorage in use · read-only · excluded from cleanup total")
+        for row in report.usage {
+            print("  \(human(row.bytes))  \(row.title.debugDescription)  \(row.reason)")
+        }
+    }
     for note in report.notes { print("\n" + note) }
     print("\nEstimated total   " + human(report.items.bytes) + "   ·   Nothing removed")
+}
+
+func developerReport(progress: Progress = { _ in }, update: (Report) -> Void = { _ in }) -> Report {
+    let busy = try? Busy.read()
+    var result = DeveloperLocations.live.scan(busy:busy,progress:progress,update:update)
+    if busy == nil { result.notes.append("Developer cleanup disabled because open files could not be checked.") }
+    return result
 }

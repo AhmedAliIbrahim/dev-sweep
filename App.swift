@@ -8,6 +8,7 @@ extension Group {
         case .modules: return "shippingbox"
         case .temp: return "doc.on.doc"
         case .system: return "internaldrive"
+        case .developer: return "hammer"
         case .containers: return "cube"
         }
     }
@@ -17,6 +18,7 @@ extension Group {
         case .modules: return .teal
         case .temp: return .orange
         case .system: return .purple
+        case .developer: return .indigo
         case .containers: return .blue
         }
     }
@@ -25,6 +27,7 @@ extension Group {
         case .cache: return "Local Docker cache unused for \(settings.dockerDays)+ days. Rebuilding can take longer."
         case .modules: return "Project and dependency age checks passed for \(settings.nodeDays) days. Reinstall before running."
         case .containers: return "Exited \(settings.dockerDays)+ days ago. Removing a container discards its writable layer."
+        case .developer: return "Whole caches include recent downloads. Android images must be unused by all detected emulator profiles."
         case .system: return "Temporary files older than \(settings.tempDays) days. Caches, logs and Xcode data older than \(settings.systemDays) days."
         case .temp: return "Your temporary files with no detected changes for \(settings.tempDays)+ days."
         }
@@ -34,6 +37,8 @@ final class Model: ObservableObject {
     @Published var opts = Options()
     @Published var report = Report()
     @Published var status = ""
+    @Published var measuring = ""
+    @Published var developerReady = false
     @Published var selected = Set<String>()
     @Published var filter: Group?
     @Published var outcome: Outcome?
@@ -58,8 +63,39 @@ final class Model: ObservableObject {
         d.set(opts.dockerDays,forKey: "dockerDays")
         refresh()
     }
+    func openCategory(_ group: Group?) {
+        filter = group
+        if group == .developer { measureDeveloperStorage() }
+    }
+
+    // Loading this tab can take time on machines with large package caches.
+    // Publish partial measurements and keep the other category views available.
+    private func measureDeveloperStorage() {
+        guard !busy, measuring.isEmpty, !developerReady else { return }
+        measuring = "Checking open files…"
+        let progress: Progress = { text in DispatchQueue.main.async { self.measuring = text } }
+        let display: (Report) -> Void = { partial in
+            DispatchQueue.main.async {
+                self.report.items.removeAll { $0.group == .developer }
+                self.report.items += partial.items
+                self.report.usage = partial.usage
+            }
+        }
+        DispatchQueue.global(qos:.utility).async {
+            let extra = developerReport(progress:progress, update:display)
+            display(extra)
+            DispatchQueue.main.async {
+                self.report.notes += extra.notes
+                self.report.free = extra.free
+                self.developerReady = true
+                self.measuring = ""
+            }
+        }
+    }
+
     func refresh(removing chosen: [Item] = []) {
-        guard !busy else { return }
+        guard !busy, measuring.isEmpty else { return }
+        developerReady = false
         let settings = opts
         selected.removeAll()
         outcome = nil
@@ -72,6 +108,7 @@ final class Model: ObservableObject {
                 self.report = data
                 self.status = ""
                 self.outcome = result
+                if self.filter == .developer { self.measureDeveloperStorage() }
             }
         }
     }
@@ -204,6 +241,12 @@ struct ReviewView: View {
                 if groups.contains(.system) {
                     Text("Apps may need to download or rebuild cached data. Deleted logs will no longer be available for troubleshooting.")
                 }
+                if items.contains(where:{ $0.developer == .packageCache }) {
+                    Text("Selected package caches will be cleared in full. Offline builds can fail until dependencies are downloaded again.")
+                }
+                if items.contains(where:{ $0.developer == .android }) {
+                    Text("Confirm you do not use these SDK images with other emulator profiles. You can reinstall them in Android SDK Manager.")
+                }
                 if groups.contains(.temp) { Text("Check that you no longer need the selected temporary files.") }
             }.fixedSize(horizontal:false,vertical:true)
             HStack {
@@ -228,7 +271,7 @@ struct Dashboard: View {
         let active = model.filter == group
         let size = group.map { model.report.group($0).bytes } ?? model.report.items.bytes
         return Button {
-            model.filter = group
+            model.openCategory(group)
         } label: {
             HStack(spacing:9) {
                 Image(systemName:group?.icon ?? "square.grid.2x2")
@@ -237,7 +280,8 @@ struct Dashboard: View {
                 Text(group?.rawValue ?? "All items").fontWeight(active ? .semibold : .regular)
                     .lineLimit(1).minimumScaleFactor(0.9).layoutPriority(1)
                 Spacer(minLength:3)
-                Text(human(size)).font(.caption).monospacedDigit()
+                Text(group == .developer && !model.developerReady ? (model.measuring.isEmpty ? "Scan" : "Scanning") : human(size))
+                    .font(.caption).monospacedDigit()
                     .foregroundStyle(active ? .white.opacity(0.86) : Color.secondary)
             }
             .padding(.horizontal,10).frame(height:36)
@@ -268,7 +312,7 @@ struct Dashboard: View {
             Button { showOptions = true } label: {
                 Label("Scan settings…",systemImage:"slider.horizontal.3")
                     .frame(maxWidth:.infinity,alignment:.leading).padding(10).contentShape(Rectangle())
-            }.buttonStyle(.plain).keyboardShortcut(",",modifiers:.command).disabled(model.busy)
+            }.buttonStyle(.plain).keyboardShortcut(",",modifiers:.command).disabled(model.busy || !model.measuring.isEmpty)
         }.padding(.horizontal,13).padding(.top,22).padding(.bottom,9).frame(width:260)
         .background(.thinMaterial)
     }
@@ -279,6 +323,8 @@ struct Dashboard: View {
                 Text(model.filter?.rawValue ?? "Storage review").font(.system(size:25,weight:.semibold))
                 if model.busy {
                     Text(model.status).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                } else if model.filter == .developer {
+                    Text("\(human(items.bytes)) available for review · read-only sizes excluded").foregroundStyle(.secondary)
                 } else {
                     Text("\(items.count) \(items.count == 1 ? "item" : "items") · \(human(items.bytes)) estimated")
                         .foregroundStyle(.secondary).monospacedDigit()
@@ -286,7 +332,7 @@ struct Dashboard: View {
             }
             Spacer()
             Button { model.refresh() } label: { Label("Rescan",systemImage:"arrow.clockwise") }
-                .keyboardShortcut("r",modifiers:.command).disabled(model.busy)
+                .keyboardShortcut("r",modifiers:.command).disabled(model.busy || !model.measuring.isEmpty)
         }.padding(inset)
     }
 
@@ -310,6 +356,11 @@ struct Dashboard: View {
                     ForEach(SystemArea.allCases) { area in
                         systemRows(area, items.filter { $0.system?.area == area })
                     }
+                } else if kind == .developer {
+                    let android = items.filter { $0.developer == .android }
+                    let caches = items.filter { $0.developer == .packageCache }
+                    if !android.isEmpty { Text("Unreferenced Android images").font(.subheadline.bold()); rows(android) }
+                    if !caches.isEmpty { Text("Package caches · all ages").font(.subheadline.bold()); rows(caches) }
                 } else { rows(items) }
             }
         }
@@ -358,6 +409,32 @@ struct Dashboard: View {
         }
     }
 
+    var readOnlyStorage: some View {
+        let entries = model.report.usage
+        let biggest = max(1,entries.map(\.bytes).max() ?? 0)
+        return VStack(alignment:.leading,spacing:12) {
+            Label("Storage in use · read-only",systemImage:"lock").font(.headline)
+            Text("These measurements are for reference. The Docker disk includes Docker data counted elsewhere.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            ForEach(entries) { entry in
+                VStack(alignment:.leading,spacing:5) {
+                    HStack {
+                        Text(verbatim:entry.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(human(entry.bytes)).monospacedDigit()
+                    }
+                    GeometryReader { geo in
+                        Capsule().fill(.quaternary).overlay(alignment:.leading) {
+                            Capsule().fill(Color.indigo.opacity(0.68))
+                                .frame(width:geo.size.width * CGFloat(entry.bytes) / CGFloat(biggest))
+                        }
+                    }.frame(height:5)
+                    Text(entry.reason).font(.caption).foregroundStyle(.secondary)
+                }.help(shortPath(entry.path))
+            }
+        }.padding(16).background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:12))
+    }
+
     var warnings: [String] { (model.outcome?.issues ?? []) + model.report.notes }
     var results: some View {
         ScrollViewReader { proxy in
@@ -375,7 +452,19 @@ struct Dashboard: View {
                             .multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true)
                         }.buttonStyle(.link)
                     }
-                    if model.filter != .system && (model.filter.map { model.report.group($0) } ?? model.report.items).isEmpty {
+                    if !model.measuring.isEmpty {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text(model.measuring).foregroundStyle(.secondary)
+                        }
+                    }
+                    if model.filter == .developer {
+                        section(.developer)
+                        if !model.report.usage.isEmpty { readOnlyStorage }
+                        if model.developerReady && model.report.group(.developer).isEmpty {
+                            Text("No eligible package caches or unreferenced Android images.").foregroundStyle(.secondary)
+                        }
+                    } else if model.filter != .system && (model.filter.map { model.report.group($0) } ?? model.report.items).isEmpty {
                         VStack(spacing:10) {
                             Image(systemName:"tray").font(.system(size:30)).foregroundStyle(.secondary)
                             Text("No items to review").font(.title3.weight(.medium))
@@ -403,7 +492,7 @@ struct Dashboard: View {
             Spacer()
             if !chosen.isEmpty { Button("Clear selection") { model.selected.removeAll() }.buttonStyle(.plain) }
             Button("Review…") { showReview = true }
-                .buttonStyle(.borderedProminent).controlSize(.large).disabled(chosen.isEmpty || model.busy)
+                .buttonStyle(.borderedProminent).controlSize(.large).disabled(chosen.isEmpty || model.busy || !model.measuring.isEmpty)
         }.padding(.horizontal,inset).padding(.vertical,15)
     }
     var body: some View {
@@ -442,7 +531,18 @@ struct DevSweep: App {
     @StateObject private var model = Model()
     init() {
         guard getuid() != 0 else { print("Run Dev Sweep as your normal macOS user."); exit(1) }
-        if CommandLine.arguments.contains("--scan") { printReport(scan(Options())); exit(0) }
+        if CommandLine.arguments.contains("--scan") {
+            var report = scan(Options())
+            if CommandLine.arguments.contains("--developer") {
+                let extra = developerReport()
+                report.items += extra.items
+                report.usage = extra.usage
+                report.notes += extra.notes
+                report.free = extra.free
+            }
+            printReport(report)
+            exit(0)
+        }
     }
     var body: some Scene {
         Window("Dev Sweep",id:"review") {

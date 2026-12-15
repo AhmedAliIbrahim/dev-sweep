@@ -24,6 +24,7 @@ let inaccessible = Problem("Access denied or item disappeared.")
 enum Group: String, CaseIterable, Identifiable {
     case cache = "Build cache", modules = "Node modules", containers = "Containers", temp = "Temporary files"
     case system = "System Cleanup"
+    case developer = "Developer storage"
     var id: String { rawValue }
 }
 struct Options {
@@ -51,12 +52,14 @@ struct Item: Identifiable {
     let age: Int
     var file: Tree? = nil
     var system: SystemTarget? = nil
+    var developer: DeveloperKind? = nil
     var proof: String = ""
     var id: String { group.id + "|" + key }
 }
 struct Report {
     var items = [Item]()
     var notes = [String]()
+    var usage = [Measurement]()
     var free = freeBytes()
     func group(_ kind: Group) -> [Item] { items.filter { $0.group == kind } }
 }
@@ -147,7 +150,7 @@ func names(_ fd: Int32) throws -> [String] {
     }
     return result.sorted()
 }
-struct Stamp: Equatable {
+struct Stamp: Hashable {
     let device: dev_t
     let inode: ino_t
     let mode: mode_t
@@ -169,7 +172,7 @@ struct Tree: Equatable {
     var bytes: Int64 = 0
     var latest: TimeInterval = 0
     static func read(_ parent: Int32, _ name: String, _ device: dev_t, _ cutoff: TimeInterval,
-                     modules: Bool, system: SystemTarget? = nil, depth: Int = 0) throws -> Tree {
+                     modules: Bool, system: SystemTarget? = nil, developer: DeveloperWalk? = nil, depth: Int = 0) throws -> Tree {
         var st = stat()
         guard depth < 160, fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
               st.st_dev == device, st.st_uid == myID, mtime(st) <= cutoff,
@@ -177,6 +180,7 @@ struct Tree: Equatable {
         else { throw changed }
         if let target = system, !target.permits(name,st) { throw changed }
         var result = Tree(name: name, stamp: Stamp(st), latest: mtime(st))
+        developer?.include(name,result.stamp,depth)
         switch st.st_mode & S_IFMT {
         case S_IFDIR:
             let child = openat(parent, name, directoryFlags)
@@ -185,18 +189,19 @@ struct Tree: Equatable {
             var check = stat()
             guard fstat(child, &check) == 0, Stamp(check) == result.stamp else { throw changed }
             let entries = try names(child)
-            if !modules && (entries.contains("package.json") || entries.contains("node_modules")
+            if !modules && developer?.kind != .packageCache && (entries.contains("package.json") || entries.contains("node_modules")
                             || entries.contains("Cargo.toml") || entries.contains("Gemfile")
                             || entries.contains(where: { $0.hasSuffix(".lock") })) { throw changed }
             for entry in entries {
-                let subtree = try read(child, entry, device, cutoff, modules: modules, system: system, depth: depth+1)
-                result.children.append(subtree)
+                let subtree = try read(child, entry, device, cutoff, modules: modules, system: system, developer: developer, depth: depth+1)
+                if developer?.materialize != false { result.children.append(subtree) }
                 result.bytes += subtree.bytes
                 result.latest = max(result.latest, subtree.latest)
             }
         case S_IFREG:
+            if developer != nil && st.st_nlink != 1 { throw changed }
             if st.st_nlink == 1 { result.bytes = Int64(st.st_blocks) * 512 }
-        case S_IFLNK where (modules || system == .derived) && depth > 0:
+        case S_IFLNK where (modules || system == .derived || developer?.kind == .packageCache) && depth > 0:
             break // Unlink the symlink itself only. This includes node_modules/.bin links.
         default: throw changed
         }
@@ -258,7 +263,7 @@ func localItem(_ group: Group, _ path: String, _ options: Options, _ busy: Busy,
     case .modules:
         days = options.nodeDays
         system = nil
-        guard name == "node_modules", nodeProject(parent, cutoff: now - day * Double(days), busy: busy) else { throw changed }
+        guard name == "node_modules", !DeveloperLocations.live.reserved(path), nodeProject(parent, cutoff: now - day * Double(days), busy: busy) else { throw changed }
     case .temp:
         days = options.tempDays
         system = nil

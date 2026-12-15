@@ -112,6 +112,7 @@ struct SystemLocations {
         }
         guard !name.hasPrefix(".") else { return nil }
         if parent == caches, folder(path) {
+            guard name.lowercased() != "yarn" else { return nil }
             return .cache(SystemArea.assistant(name) ?? .caches)
         }
         if parent == derived, Self.sharedXcode.contains(name), folder(path) { return .derived }
