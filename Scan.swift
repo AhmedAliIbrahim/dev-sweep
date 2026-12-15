@@ -15,17 +15,7 @@ func scan(_ opts: Options, progress: Progress = { _ in }) -> Report {
     progress("Checking open files…")
     do {
         let busy = try Busy.read()
-        progress("Measuring temporary files…")
-        for root in temporaryRoots() {
-            guard let entries = try? fm.contentsOfDirectory(atPath: root) else {
-                report.notes.append("Could not read " + shortPath(root))
-                continue
-            }
-            for name in entries {
-                let path = root + "/" + name
-                if let item = try? localItem(.temp,path,opts,busy,now) { report.items.append(item) }
-            }
-        }
+        SystemLocations.live.scan(into:&report, options:opts, busy:busy, now:now, progress:progress)
         var seen = Set<String>(), skipped = 0
         for root in opts.roots {
             progress("Looking for projects in " + shortPath(root) + "…")
@@ -61,7 +51,7 @@ func clean(_ selected: [Item], options: Options, progress: Progress) -> Outcome 
     var result = Outcome()
     let engine = Docker()
     // Check files first so an extended cache prune cannot stale the open-file list.
-    let files = selected.filter { $0.group == .modules || $0.group == .temp }
+    let files = selected.filter { $0.group == .modules || $0.group == .temp || $0.group == .system }
     let containers = selected.filter { $0.group == .containers }
     let cache = selected.filter { $0.group == .cache }
     var lastCheck = Date.distantPast
@@ -72,7 +62,7 @@ func clean(_ selected: [Item], options: Options, progress: Progress) -> Outcome 
             switch item.group {
             case .cache, .containers:
                 result.docker += try engine.remove(item, days: options.dockerDays)
-            case .temp, .modules:
+            case .temp, .modules, .system:
                 if Date().timeIntervalSince(lastCheck) > 5 {
                     busy = try Busy.read()
                     lastCheck = Date()
@@ -93,7 +83,8 @@ func printReport(_ report: Report) {
         let rows = report.group(group)
         print("\n\(group.rawValue)   \(rows.count) items   \(human(rows.bytes)) estimated")
         for row in rows {
-            let label = group == .containers ? row.title + "  " + row.detail : row.detail
+            let prefix = row.system.map { $0.label + "  " } ?? ""
+            let label = group == .containers ? row.title + "  " + row.detail : prefix + row.detail
             print("  \(human(row.size))  \(row.age)d  \(label.debugDescription)")
         }
     }

@@ -14,7 +14,7 @@ func human(_ bytes: Int64) -> String {
 func freeBytes() -> Int64 {
     (try? fm.attributesOfFileSystem(forPath: home)[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
 }
-struct Problem: LocalizedError {
+struct Problem: LocalizedError, Equatable {
     let message: String
     init(_ text: String) { message = text }
     var errorDescription: String? { message }
@@ -23,11 +23,13 @@ let changed = Problem("Item changed or is no longer eligible. Scan again.")
 let inaccessible = Problem("Access denied or item disappeared.")
 enum Group: String, CaseIterable, Identifiable {
     case cache = "Build cache", modules = "Node modules", containers = "Containers", temp = "Temporary files"
+    case system = "System Cleanup"
     var id: String { rawValue }
 }
 struct Options {
     var nodeDays = 30
     var tempDays = 7
+    var systemDays = 30
     var dockerDays = 7
     var roots = defaultRoots()
     static func defaultRoots() -> [String] {
@@ -48,6 +50,7 @@ struct Item: Identifiable {
     let size: Int64
     let age: Int
     var file: Tree? = nil
+    var system: SystemTarget? = nil
     var proof: String = ""
     var id: String { group.id + "|" + key }
 }
@@ -90,8 +93,8 @@ struct Busy {
     var paths = Set<String>()
     mutating func mark(_ path: String) {
         var p = path
-        if p.hasPrefix("/var/") || p.hasPrefix("/tmp/") { p = "/private" + p }
         if p.hasPrefix("/System/Volumes/Data/") { p = String(p.dropFirst("/System/Volumes/Data".count)) }
+        if p.hasPrefix("/var/") || p.hasPrefix("/tmp/") { p = "/private" + p }
         while !p.isEmpty && p != "/" && paths.insert(p).inserted {
             guard let slash = p.lastIndex(of: "/") else { break }
             p = String(p[..<slash])
@@ -166,12 +169,13 @@ struct Tree: Equatable {
     var bytes: Int64 = 0
     var latest: TimeInterval = 0
     static func read(_ parent: Int32, _ name: String, _ device: dev_t, _ cutoff: TimeInterval,
-                     modules: Bool, depth: Int = 0) throws -> Tree {
+                     modules: Bool, system: SystemTarget? = nil, depth: Int = 0) throws -> Tree {
         var st = stat()
         guard depth < 160, fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
               st.st_dev == device, st.st_uid == myID, mtime(st) <= cutoff,
               name != ".git", name != ".hg", name != ".svn", name != ".devsweep-keep"
         else { throw changed }
+        if let target = system, !target.permits(name,st) { throw changed }
         var result = Tree(name: name, stamp: Stamp(st), latest: mtime(st))
         switch st.st_mode & S_IFMT {
         case S_IFDIR:
@@ -185,14 +189,14 @@ struct Tree: Equatable {
                             || entries.contains("Cargo.toml") || entries.contains("Gemfile")
                             || entries.contains(where: { $0.hasSuffix(".lock") })) { throw changed }
             for entry in entries {
-                let subtree = try read(child, entry, device, cutoff, modules: modules, depth: depth+1)
+                let subtree = try read(child, entry, device, cutoff, modules: modules, system: system, depth: depth+1)
                 result.children.append(subtree)
                 result.bytes += subtree.bytes
                 result.latest = max(result.latest, subtree.latest)
             }
         case S_IFREG:
             if st.st_nlink == 1 { result.bytes = Int64(st.st_blocks) * 512 }
-        case S_IFLNK where modules && depth > 0:
+        case S_IFLNK where (modules || system == .derived) && depth > 0:
             break // Unlink the symlink itself only. This includes node_modules/.bin links.
         default: throw changed
         }
@@ -241,29 +245,61 @@ func tempNameAllowed(_ name: String) -> Bool {
     let protected = ["com.apple.", "com.docker.", "org.chromium.", "launchd", "ssh-", "gpg-", "tmux-", ".x11", "system.", "vscode-ipc-"]
     return !protected.contains(where: lower.hasPrefix) && ![".lock",".pid",".sock",".app",".keychain",".photoslibrary"].contains(where: lower.hasSuffix)
 }
-func localItem(_ group: Group, _ path: String, _ options: Options, _ busy: Busy, _ now: TimeInterval) throws -> Item {
+func localItem(_ group: Group, _ path: String, _ options: Options, _ busy: Busy, _ now: TimeInterval,
+               locations: SystemLocations = .live) throws -> Item {
     let parent = (path as NSString).deletingLastPathComponent
     let name = (path as NSString).lastPathComponent
-    let isNode = group == .modules
-    let cutoff = now - day * Double(isNode ? options.nodeDays : options.tempDays)
-    guard !busy.paths.contains(path), let st = metadata(parent),
-          isNode ? (name == "node_modules" && nodeProject(parent, cutoff: cutoff, busy: busy)) :
-                  (group == .temp && tempNameAllowed(name)) else { throw changed }
+    guard !busy.paths.contains(path), let st = metadata(parent) else { throw changed }
     let fd = try openFolder(parent)
     defer { close(fd) }
-    let tree = try Tree.read(fd, name, st.st_dev, cutoff, modules: isNode)
+    let system: SystemTarget?
+    let days: Int
+    switch group {
+    case .modules:
+        days = options.nodeDays
+        system = nil
+        guard name == "node_modules", nodeProject(parent, cutoff: now - day * Double(days), busy: busy) else { throw changed }
+    case .temp:
+        days = options.tempDays
+        system = nil
+        guard tempNameAllowed(name), SystemArea.assistant(name) == nil else { throw changed }
+    case .system:
+        guard let target = locations.target(path) else { throw changed }
+        if target == .derived && parent != locations.derived && busy.paths.contains(parent) { throw changed }
+        days = target.days(options)
+        system = target
+    default: throw changed
+    }
+    guard days > 0 else { throw changed }
+    let tree = try Tree.read(fd, name, st.st_dev, now - day * Double(days), modules: group == .modules, system: system)
     guard tree.bytes > 0 else { throw changed }
-    let title = isNode ? (parent as NSString).lastPathComponent : name
+    var title = group == .modules ? (parent as NSString).lastPathComponent : name
+    if let target = system {
+        switch target {
+        case .derived where parent != locations.derived:
+            let project = (parent as NSString).lastPathComponent
+            title = String(project.dropLast(29)) + " · " + name
+        case .cache, .temporary:
+            if target.label != target.area.rawValue { title = target.label + " · " + name }
+        default: break
+        }
+    }
     return Item(group: group, key: path, title: title, detail: shortPath(path), size: tree.bytes,
-                age: Int((now-tree.latest)/day), file: tree)
+                age: Int((now-tree.latest)/day), file: tree, system: system)
 }
-func eraseLocal(_ item: Item, _ options: Options, _ busy: Busy, _ tempRoots: [String]) throws {
+func eraseLocal(_ item: Item, _ options: Options, _ busy: Busy, _ tempRoots: [String],
+                locations: SystemLocations = .live) throws {
     let parent = (item.key as NSString).deletingLastPathComponent
-    guard item.group == .temp ? tempRoots.contains(parent) :
-            (item.group == .modules && options.roots.contains(where: { parent == $0 || parent.hasPrefix($0 + "/") })),
-          let saved = item.file else { throw changed }
-    let fresh = try localItem(item.group, item.key, options, busy, Date().timeIntervalSince1970)
-    guard saved == fresh.file else { throw changed }
+    guard let saved = item.file else { throw changed }
+    switch item.group {
+    case .temp: guard tempRoots.contains(parent) else { throw changed }
+    case .modules:
+        guard options.roots.contains(where: { parent == $0 || parent.hasPrefix($0 + "/") }) else { throw changed }
+    case .system: guard item.system != nil else { throw changed }
+    default: throw changed
+    }
+    let fresh = try localItem(item.group, item.key, options, busy, Date().timeIntervalSince1970, locations:locations)
+    guard saved == fresh.file, fresh.system == item.system else { throw changed }
     let fd = try openFolder(parent)
     defer { close(fd) }
     try saved.erase(fd)

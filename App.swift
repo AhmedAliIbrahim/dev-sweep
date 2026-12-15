@@ -7,6 +7,7 @@ extension Group {
         case .cache: return "square.3.layers.3d"
         case .modules: return "shippingbox"
         case .temp: return "doc.on.doc"
+        case .system: return "internaldrive"
         case .containers: return "cube"
         }
     }
@@ -15,6 +16,7 @@ extension Group {
         case .cache: return .indigo
         case .modules: return .teal
         case .temp: return .orange
+        case .system: return .purple
         case .containers: return .blue
         }
     }
@@ -23,6 +25,7 @@ extension Group {
         case .cache: return "Local Docker cache unused for \(settings.dockerDays)+ days. Rebuilding can take longer."
         case .modules: return "Project and dependency age checks passed for \(settings.nodeDays) days. Reinstall before running."
         case .containers: return "Exited \(settings.dockerDays)+ days ago. Removing a container discards its writable layer."
+        case .system: return "Temporary files older than \(settings.tempDays) days. Caches, logs and Xcode data older than \(settings.systemDays) days."
         case .temp: return "Your temporary files with no detected changes for \(settings.tempDays)+ days."
         }
     }
@@ -40,7 +43,7 @@ final class Model: ObservableObject {
     init() {
         let d = UserDefaults.standard
         if let roots = d.stringArray(forKey: "roots") { opts.roots = roots }
-        for (key, kp) in [("nodeDays",\Options.nodeDays),("tempDays",\Options.tempDays),("dockerDays",\Options.dockerDays)] {
+        for (key, kp) in [("nodeDays",\Options.nodeDays),("tempDays",\Options.tempDays),("systemDays",\Options.systemDays),("dockerDays",\Options.dockerDays)] {
             let val = d.integer(forKey: key)
             if [1,7,14,30,60,90,180].contains(val) { opts[keyPath:kp] = val }
         }
@@ -51,6 +54,7 @@ final class Model: ObservableObject {
         d.set(opts.roots,forKey: "roots")
         d.set(opts.nodeDays,forKey: "nodeDays")
         d.set(opts.tempDays,forKey: "tempDays")
+        d.set(opts.systemDays,forKey: "systemDays")
         d.set(opts.dockerDays,forKey: "dockerDays")
         refresh()
     }
@@ -137,7 +141,8 @@ struct OptionsView: View {
             Text("Scan settings").font(.title2.bold())
             Text("Minimum age").font(.headline)
             HStack { Text("Node modules"); Spacer(); age("",$edited.nodeDays).labelsHidden() }
-            HStack { Text("Temporary files"); Spacer(); age("",$edited.tempDays).labelsHidden() }
+            HStack { Text("All temporary files"); Spacer(); age("",$edited.tempDays).labelsHidden() }
+            HStack { Text("App caches, logs and Xcode data"); Spacer(); age("",$edited.systemDays).labelsHidden() }
             HStack { Text("Exited containers and build cache"); Spacer(); age("",$edited.dockerDays).labelsHidden() }
             Divider()
             HStack {
@@ -196,6 +201,9 @@ struct ReviewView: View {
                 if groups.contains(.modules) {
                     Text("Reinstall project dependencies before use. Any local edits inside node_modules will be lost.")
                 }
+                if groups.contains(.system) {
+                    Text("Apps may need to download or rebuild cached data. Deleted logs will no longer be available for troubleshooting.")
+                }
                 if groups.contains(.temp) { Text("Check that you no longer need the selected temporary files.") }
             }.fixedSize(horizontal:false,vertical:true)
             HStack {
@@ -213,6 +221,7 @@ struct Dashboard: View {
     @State var showOptions = false
     @State var showReview = false
     @State var showIssues = false
+    @State private var expanded = Set<SystemArea>()
     private let inset: CGFloat = 24
 
     func entry(_ group: Group?) -> some View {
@@ -226,6 +235,7 @@ struct Dashboard: View {
                     .font(.system(size:15,weight:.medium)).frame(width:20)
                     .foregroundStyle(active ? Color.white : (group?.hue ?? .accentColor))
                 Text(group?.rawValue ?? "All items").fontWeight(active ? .semibold : .regular)
+                    .lineLimit(1).minimumScaleFactor(0.9).layoutPriority(1)
                 Spacer(minLength:3)
                 Text(human(size)).font(.caption).monospacedDigit()
                     .foregroundStyle(active ? .white.opacity(0.86) : Color.secondary)
@@ -259,7 +269,7 @@ struct Dashboard: View {
                 Label("Scan settings…",systemImage:"slider.horizontal.3")
                     .frame(maxWidth:.infinity,alignment:.leading).padding(10).contentShape(Rectangle())
             }.buttonStyle(.plain).keyboardShortcut(",",modifiers:.command).disabled(model.busy)
-        }.padding(.horizontal,13).padding(.top,22).padding(.bottom,9).frame(width:235)
+        }.padding(.horizontal,13).padding(.top,22).padding(.bottom,9).frame(width:260)
         .background(.thinMaterial)
     }
     var header: some View {
@@ -282,7 +292,7 @@ struct Dashboard: View {
 
     @ViewBuilder func section(_ kind: Group) -> some View {
         let items = model.report.group(kind)
-        if !items.isEmpty {
+        if !items.isEmpty || (kind == .system && model.filter == .system) {
             VStack(alignment:.leading,spacing:11) {
                 HStack(spacing:10) {
                     Badge(group:kind)
@@ -296,25 +306,64 @@ struct Dashboard: View {
                             .fixedSize(horizontal:false,vertical:true)
                     }
                 }
-                LazyVStack(spacing:0) {
-                    ForEach(items) { item in
-                        if item.id != items.first?.id { Divider().padding(.leading,15) }
-                        CandidateRow(item:item,checked:Binding(get:{ model.selected.contains(item.id) },set:{ on in
-                            if on { model.selected.insert(item.id) } else { model.selected.remove(item.id) }
-                        }))
+                if kind == .system {
+                    ForEach(SystemArea.allCases) { area in
+                        systemRows(area, items.filter { $0.system?.area == area })
                     }
-                }.background(Color(nsColor:.controlBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius:10))
-                    .overlay(RoundedRectangle(cornerRadius:10).stroke(Color.secondary.opacity(0.2)))
+                } else { rows(items) }
             }
         }
     }
+    func rows(_ items: [Item]) -> some View {
+        LazyVStack(spacing:0) {
+            ForEach(items) { item in
+                if item.id != items.first?.id { Divider().padding(.leading,15) }
+                CandidateRow(item:item,checked:Binding(get:{ model.selected.contains(item.id) },set:{ on in
+                    if on { model.selected.insert(item.id) } else { model.selected.remove(item.id) }
+                }))
+            }
+        }.background(Color(nsColor:.controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius:10))
+            .overlay(RoundedRectangle(cornerRadius:10).stroke(Color.secondary.opacity(0.2)))
+    }
+
+    func systemRows(_ area: SystemArea, _ items: [Item]) -> some View {
+        let count = items.filter { model.selected.contains($0.id) }.count
+        let open = expanded.contains(area)
+        let countText = count > 0 ? "\(count) of \(items.count) selected" : "\(items.count) eligible"
+        return VStack(spacing:8) {
+            HStack(spacing:10) {
+                Button {
+                    if open { expanded.remove(area) } else { expanded.insert(area) }
+                } label: {
+                    HStack(spacing:10) {
+                        Image(systemName: "chevron.right").font(.caption.bold())
+                            .rotationEffect(.degrees(open ? 90 : 0)).frame(width:12)
+                        Text(area.rawValue).fontWeight(.medium)
+                        Text(countText).foregroundStyle(.secondary).font(.callout)
+                        Spacer()
+                        Text(human(items.bytes)).monospacedDigit()
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(items.isEmpty)
+                if open && items.count > 1 {
+                    Button(count == items.count ? "Clear" : "Select all") {
+                        let keys = items.map(\.id)
+                        if count == items.count { model.selected.subtract(keys) }
+                        else { model.selected.formUnion(keys) }
+                    }.controlSize(.small)
+                }
+            }.padding(.horizontal,14).frame(height:36)
+                .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:9))
+            if open && !items.isEmpty { rows(items) }
+        }
+    }
+
     var warnings: [String] { (model.outcome?.issues ?? []) + model.report.notes }
     var results: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment:.leading,spacing:24) {
-                    Color.clear.frame(height:0).id("top").padding(.bottom,-24)
+                LazyVStack(alignment:.leading,spacing:16) {
+                    Color.clear.frame(height:0).id("top")
                     if let result = model.outcome {
                         Label(result.summary,systemImage:result.issues.isEmpty ? "checkmark.circle.fill" : "info.circle")
                             .foregroundStyle(result.issues.isEmpty ? Color.green : Color.primary).fontWeight(.medium)
@@ -326,7 +375,7 @@ struct Dashboard: View {
                             .multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true)
                         }.buttonStyle(.link)
                     }
-                    if (model.filter.map { model.report.group($0) } ?? model.report.items).isEmpty {
+                    if model.filter != .system && (model.filter.map { model.report.group($0) } ?? model.report.items).isEmpty {
                         VStack(spacing:10) {
                             Image(systemName:"tray").font(.system(size:30)).foregroundStyle(.secondary)
                             Text("No items to review").font(.title3.weight(.medium))
@@ -339,7 +388,7 @@ struct Dashboard: View {
                             if model.filter == nil || model.filter == kind { section(kind) }
                         }
                     }
-                }.padding(.horizontal,inset).padding(.vertical,20)
+                }.padding(.horizontal,inset).padding(.bottom,20)
             }.onChange(of:model.filter) { _ in proxy.scrollTo("top",anchor:.top) }
         }
     }
