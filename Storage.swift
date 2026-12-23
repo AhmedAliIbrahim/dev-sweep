@@ -53,6 +53,8 @@ struct Item: Identifiable {
     var file: Tree? = nil
     var system: SystemTarget? = nil
     var developer: DeveloperKind? = nil
+    var profiles = [String]()
+    var requiresAcknowledgement: Bool { !profiles.isEmpty || developer == .claude || developer == .ruby || developer == .ollama }
     var proof: String = ""
     var id: String { group.id + "|" + key }
 }
@@ -189,7 +191,7 @@ struct Tree: Equatable {
             var check = stat()
             guard fstat(child, &check) == 0, Stamp(check) == result.stamp else { throw changed }
             let entries = try names(child)
-            if !modules && developer?.kind != .packageCache && (entries.contains("package.json") || entries.contains("node_modules")
+            if !modules && developer?.kind.containsPackages != true && (entries.contains("package.json") || entries.contains("node_modules")
                             || entries.contains("Cargo.toml") || entries.contains("Gemfile")
                             || entries.contains(where: { $0.hasSuffix(".lock") })) { throw changed }
             for entry in entries {
@@ -201,7 +203,7 @@ struct Tree: Equatable {
         case S_IFREG:
             if developer != nil && st.st_nlink != 1 { throw changed }
             if st.st_nlink == 1 { result.bytes = Int64(st.st_blocks) * 512 }
-        case S_IFLNK where (modules || system == .derived || developer?.kind == .packageCache) && depth > 0:
+        case S_IFLNK where (modules || system == .derived || developer?.kind.containsPackages == true) && depth > 0:
             break // Unlink the symlink itself only. This includes node_modules/.bin links.
         default: throw changed
         }

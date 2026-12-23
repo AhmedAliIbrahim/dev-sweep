@@ -155,6 +155,8 @@ do {
     try fixtures()
     try systemFixtures()
     try developerFixtures()
+    try managedFixtures()
+    try ollamaFixtures()
     try dockerFixtures()
     print("\(checks) checks passed")
 } catch { print("Error: \(error)"); exit(1) }

@@ -8,7 +8,7 @@ app="$build/Dev Sweep.app"
 cache="$build/SwiftCache"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$cache"
 cp Info.plist "$app/Contents/Info.plist"
-sources=(Storage.swift SystemCleanup.swift DeveloperStorage.swift Docker.swift Scan.swift App.swift)
+sources=(Storage.swift SystemCleanup.swift DeveloperStorage.swift Ollama.swift Docker.swift Scan.swift App.swift)
 target="$app/Contents/MacOS/DevSweep"
 compile_slice() {
     /usr/bin/swiftc -module-cache-path "$cache" -O -target "$1-apple-macosx13.0" \

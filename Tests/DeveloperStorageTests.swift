@@ -33,7 +33,7 @@ func developerFixtures() throws {
     try write(first,profile + "/config.ini")
     try write("path=" + profile,root + "/.android/avd/first.ini")
     try file(profile + "/userdata-qemu.img")
-    mustSkip("Never offer the configured ARM64 image") { _ = try inspect(primary) }
+    mustSkip("Standard image cleanup rejects the configured ARM64 image") { _ = try inspect(primary) }
     mustSkip("Unrecognized package metadata is protected") { _ = try inspect(unknown) }
     let initial = try inspect(second)
     check(initial.developer == .android && initial.size > 0,"Different ABI of same Android API is independent")
@@ -79,8 +79,11 @@ func developerFixtures() throws {
     open.mark(gradle + "/busy")
     let report = locations.scan(busy:open,progress:{_ in})
     let offered = Set(report.items.map(\.key))
-    check(offered == [yarn,npm,root + "/.yarn/berry/cache"], "Only eligible cache paths offered with busy Gradle and pinned npx")
-    check(report.usage.count == 10 && offered.isDisjoint(with:report.usage.map(\.path)), "Protected storage sizes excluded from cleanup totals")
+    check(offered == [yarn,npm,root + "/.yarn/berry/cache",primary,second], "Exclude busy Gradle and pinned npx while reviewing linked images")
+    let linked = report.items.filter { $0.developer == .android }
+    check(linked.count == 2 && linked.allSatisfy { $0.requiresAcknowledgement && !$0.profiles.isEmpty },
+          "Each linked image names its profiles and requires additional confirmation")
+    check(report.usage.count == 8 && offered.isDisjoint(with:report.usage.map(\.path)), "Protected storage sizes excluded from cleanup totals")
     check(locations.scan(busy:nil,progress:{_ in}).items.isEmpty,"Missing open-file check disables developer removal")
     check(locations.reserved(yarn + "/package/node_modules") && !locations.reserved(yarn + "-elsewhere"), "Exclude overlapping Node project scans")
     let system = SystemLocations(userHome:root,varTemp:root + "/var/tmp",temp:[])
@@ -100,6 +103,18 @@ func developerFixtures() throws {
     check(!folder(gradle) && !folder(yarn) && regular(root + "/.gradle/gradle.properties")
           && regular(root + "/.gradle/wrapper/dists/version/tool") && regular(root + "/.npmrc")
           && regular(profile + "/config.ini") && folder(excluded),"Cache cleanup preserves settings, distributions and symlink targets")
+    let configured = linked.first { $0.key == primary }!
+    mustSkip("A linked image needs additional acknowledgement") { try locations.erase(configured,busy:{busy}) }
+    open.mark(profile + "/userdata-qemu.img")
+    mustSkip("Running device blocks linked image removal") { try locations.erase(configured,busy:{open},confirmedImpact:true) }
+    try write(first,custom + "/config.ini")
+    mustSkip("A second profile added since review blocks the removal") {
+        try locations.erase(configured,busy:{busy},confirmedImpact:true)
+    }
+    try write("image.sysdir.1=" + second,custom + "/config.ini")
+    try locations.erase(configured,busy:{busy},confirmedImpact:true)
+    check(!folder(primary) && regular(second + "/system.img") && regular(profile + "/config.ini")
+          && regular(profile + "/userdata-qemu.img"),"Acknowledged removal preserves the AVD and other images")
     try fm.moveItem(atPath:npm,toPath:root + "/redirected-cache")
     try fm.createSymbolicLink(atPath:npm,withDestinationPath:root + "/redirected-cache")
     mustSkip("Never traverse a redirected cache root") { _ = try inspect(npm) }

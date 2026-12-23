@@ -47,7 +47,7 @@ struct Outcome {
         return parts.joined(separator: " · ")
     }
 }
-func clean(_ selected: [Item], options: Options, progress: Progress) -> Outcome {
+func clean(_ selected: [Item], options: Options, confirmedImpact: Bool = false, progress: Progress) -> Outcome {
     var result = Outcome()
     let engine = Docker()
     // Check files first so an extended cache prune cannot stale the open-file list.
@@ -62,7 +62,7 @@ func clean(_ selected: [Item], options: Options, progress: Progress) -> Outcome 
         do {
             switch item.group {
             case .developer:
-                try DeveloperLocations.live.erase(item, busy:Busy.read)
+                try DeveloperLocations.live.erase(item, busy:Busy.read, confirmedImpact:confirmedImpact)
                 result.local += item.size
             case .cache, .containers:
                 result.docker += try engine.remove(item, days: options.dockerDays)
@@ -89,8 +89,9 @@ func printReport(_ report: Report) {
         print("\n\(group.rawValue)   \(rows.count) items   \(human(rows.bytes)) estimated")
         for row in rows {
             let prefix = row.system.map { $0.label + "  " } ?? ""
-            let label = group == .containers ? row.title + "  " + row.detail : prefix + row.detail
-            print("  \(human(row.size))  \(row.age)d  \(label.debugDescription)")
+            let label = group == .containers || group == .developer ? row.title + "  " + row.detail : prefix + row.detail
+            let age = row.developer == .ollama ? "" : "\(row.age)d  "
+            print("  \(human(row.size))  \(age)\(label.debugDescription)")
         }
     }
     if !report.usage.isEmpty {
