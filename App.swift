@@ -10,6 +10,8 @@ extension Group {
         case .system: return "internaldrive"
         case .developer: return "hammer"
         case .containers: return "cube"
+        case .images: return "square.stack.3d.up"
+        case .volumes: return "externaldrive"
         }
     }
     var hue: Color {
@@ -19,7 +21,8 @@ extension Group {
         case .temp: return .orange
         case .system: return .purple
         case .developer: return .indigo
-        case .containers: return .blue
+        case .containers, .images: return .blue
+        case .volumes: return .teal
         }
     }
     func explanation(_ settings: Options) -> String {
@@ -27,6 +30,8 @@ extension Group {
         case .cache: return "Local Docker cache unused for \(settings.dockerDays)+ days. Rebuilding can take longer."
         case .modules: return "Project and dependency age checks passed for \(settings.nodeDays) days. Reinstall before running."
         case .containers: return "Exited \(settings.dockerDays)+ days ago. Removing a container discards its writable layer."
+        case .images: return "Only images with no container references. Estimates exclude shared layers. You may need to pull or rebuild an image."
+        case .volumes: return "No running or stopped container uses these volumes. They can still hold databases and project files. Back up anything you need."
         case .developer: return "Choose individual models, images, tool versions or entire caches."
         case .system: return "Temporary files older than \(settings.tempDays) days. Caches, logs and Xcode data older than \(settings.systemDays) days."
         case .temp: return "Your temporary files with no detected changes for \(settings.tempDays)+ days."
@@ -93,7 +98,7 @@ final class Model: ObservableObject {
         }
     }
 
-    func refresh(removing chosen: [Item] = [], confirmedImpact: Bool = false) {
+    func refresh(removing chosen: [Item] = [], confirmedImpact: Bool = false, confirmedVolumes: Bool = false) {
         guard !busy, measuring.isEmpty else { return }
         developerReady = false
         let settings = opts
@@ -102,7 +107,7 @@ final class Model: ObservableObject {
         status = chosen.isEmpty ? "Starting scan…" : "Verifying selection…"
         let update: Progress = { message in DispatchQueue.main.async { self.status = message } }
         DispatchQueue.global(qos:.userInitiated).async {
-            let result = chosen.isEmpty ? nil : clean(chosen,options:settings,confirmedImpact:confirmedImpact,progress:update)
+            let result = chosen.isEmpty ? nil : clean(chosen,options:settings,confirmedImpact:confirmedImpact,confirmedVolumes:confirmedVolumes,progress:update)
             let data = scan(settings,progress:update)
             DispatchQueue.main.async {
                 self.report = data
@@ -144,15 +149,15 @@ struct CandidateRow: View {
                     label: { Image(systemName:"folder").foregroundStyle(.secondary) }
                     .buttonStyle(.plain).help("Show in Finder")
             }
-            if item.group != .cache && item.developer != .ollama {
+            if item.group != .cache && item.group != .volumes && item.developer != .ollama {
                 Text("\(item.age)d").foregroundStyle(.secondary).monospacedDigit()
-                    .help(item.group == .containers ? "Time since exit" : "Time since the last modification in this item")
+                    .help(item.group == .images ? "Time since the image was created" : item.group == .containers ? "Time since exit" : "Time since the last modification in this item")
             }
             Text(human(item.size)).fontWeight(.medium).monospacedDigit().frame(minWidth:84,alignment:.trailing)
         }
         .padding(.horizontal,14).padding(.vertical,11).contentShape(Rectangle())
         .background(checked ? Color.accentColor.opacity(0.07) : .clear)
-        .help(item.title + "\n" + item.detail + (item.file == nil || item.detail == shortPath(item.key) ? "" : "\n" + shortPath(item.key)))
+        .help(item.title + "\n" + item.detail + ((item.file == nil && item.group != .images) || item.detail == shortPath(item.key) ? "" : "\n" + shortPath(item.key)))
     }
 }
 struct OptionsView: View {
@@ -215,7 +220,8 @@ struct ReviewView: View {
     @Environment(\.dismiss) var dismiss
     let items: [Item]
     let settings: Options
-    let remove: ([Item],Bool) -> Void
+    let remove: ([Item],Bool,Bool) -> Void
+    @State private var confirmedVolumes = false
     @State private var acknowledged = false
     var requiresAcknowledgement: Bool { items.contains(where:{ $0.requiresAcknowledgement }) }
     var groups: Set<Group> { Set(items.map(\.group)) }
@@ -240,6 +246,10 @@ struct ReviewView: View {
                     }
                 }.padding(.trailing,8)
             }.frame(height:min(330,CGFloat(items.count)*68 + CGFloat(Set(items.compactMap(\.developer)).count)*48 + 90))
+            if groups.contains(.volumes) {
+                Toggle("I understand that removing the selected volumes permanently deletes their data.",isOn:$confirmedVolumes)
+                    .toggleStyle(.checkbox).fixedSize(horizontal:false,vertical:true)
+            }
             if requiresAcknowledgement {
                 Toggle("I understand how removing these items will affect my tools and local data.",isOn:$acknowledged)
                     .toggleStyle(.checkbox).fixedSize(horizontal:false,vertical:true)
@@ -247,17 +257,23 @@ struct ReviewView: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Remove permanently",role:.destructive) { dismiss(); remove(items,acknowledged) }
+                Button("Remove permanently",role:.destructive) { dismiss(); remove(items,acknowledged,confirmedVolumes) }
                     .buttonStyle(.borderedProminent).tint(.red)
-                    .disabled(requiresAcknowledgement && !acknowledged)
+                    .disabled((requiresAcknowledgement && !acknowledged) || (groups.contains(.volumes) && !confirmedVolumes))
             }
         }.padding(24).frame(width:550)
     }
     var warnings: some View {
         VStack(alignment:.leading,spacing:8) {
             Text("Removal is permanent. Items will bypass the Trash.").fontWeight(.semibold)
+            if groups.contains(.volumes) {
+                Text("Unused volumes can contain databases and backups. Verify the names below before deleting their contents.").fontWeight(.medium)
+            }
+            if groups.contains(.images) {
+                Text("Local images may need to be rebuilt or pulled again. Estimates exclude shared layers. Mac free space can change by a different amount.")
+            }
             if groups.contains(.containers) {
-                Text("Selected containers lose their writable data and configuration. Docker volumes and images stay in place.")
+                Text("Selected containers lose their writable data and configuration. Images and volumes are separate selections.")
             }
             if groups.contains(.cache) {
                 Text("Docker will prune eligible build cache unused for at least \(settings.dockerDays) days at cleanup time. The next build may be slower.")
@@ -303,6 +319,58 @@ extension DeveloperKind {
     }
 }
 
+struct StorageOverview: View {
+    let report: Report
+    private struct Segment: Identifiable {
+        let id: String
+        let bytes: Int64
+        let color: Color
+    }
+
+    var body: some View {
+        let used = max(0,report.capacity-report.free)
+        let docker = report.items.filter { [.images,.volumes,.cache,.containers].contains($0.group) }.bytes
+        let generated = report.group(.modules).bytes + report.group(.developer).bytes
+        let system = report.group(.system).bytes + report.group(.temp).bytes
+        let parts = [
+            Segment(id:"Docker",bytes:docker,color:.blue),
+            Segment(id:"Developer",bytes:generated,color:.indigo),
+            Segment(id:"System & temp",bytes:system,color:.orange),
+            Segment(id:"Other used",bytes:max(0,used-report.items.bytes),color:.secondary.opacity(0.45)),
+            Segment(id:"Free",bytes:report.free,color:.green)
+        ]
+        let scale = max(1,parts.reduce(Int64(0)) { $0 + $1.bytes })
+        if report.capacity > 0 {
+            VStack(alignment:.leading,spacing:10) {
+                HStack {
+                    Text("Mac storage").font(.headline)
+                    Spacer()
+                    Text("\(human(used)) of \(human(report.capacity)) used").monospacedDigit()
+                }
+                GeometryReader { proxy in
+                    HStack(spacing:0) {
+                        ForEach(parts) { segment in
+                            Rectangle().fill(segment.color)
+                                .frame(width:proxy.size.width * CGFloat(segment.bytes) / CGFloat(scale))
+                                .help(segment.id + " · " + human(segment.bytes))
+                        }
+                    }.clipShape(RoundedRectangle(cornerRadius:6))
+                }.frame(height:20)
+                HStack(spacing:14) {
+                    ForEach(parts) { segment in
+                        HStack(spacing:4) {
+                            Circle().fill(segment.color).frame(width:8,height:8)
+                            Text(segment.id).lineLimit(1)
+                        }.help(human(segment.bytes))
+                    }
+                }.font(.caption)
+                Text("Categories estimate items available for review. Docker usage can differ from space freed on your Mac.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }.padding(16).background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:12))
+        }
+    }
+}
+
 struct Dashboard: View {
     @ObservedObject var model: Model
     @State var showOptions = false
@@ -310,6 +378,8 @@ struct Dashboard: View {
     @State var showIssues = false
     @State private var expanded = Set<SystemArea>()
     @State private var collapsed: Set<DeveloperKind> = [.gradle,.ruby,.packageCache]
+    @State private var dockerSearch = ""
+    @State private var hideEmpty = false
     private let inset: CGFloat = 24
 
     func entry(_ group: Group?) -> some View {
@@ -322,32 +392,41 @@ struct Dashboard: View {
                 Image(systemName:group?.icon ?? "square.grid.2x2")
                     .font(.system(size:15,weight:.medium)).frame(width:20)
                     .foregroundStyle(active ? Color.white : (group?.hue ?? .accentColor))
-                Text(group?.rawValue ?? "All items").fontWeight(active ? .semibold : .regular)
+                Text(group == .images ? "Images" : group == .volumes ? "Volumes" : group?.rawValue ?? "All items").fontWeight(active ? .semibold : .regular)
                     .lineLimit(1).minimumScaleFactor(0.9).layoutPriority(1)
                 Spacer(minLength:3)
                 Text(group == .developer && !model.developerReady ? (model.measuring.isEmpty ? "Scan" : "Scanning") : human(size))
                     .font(.caption).monospacedDigit()
                     .foregroundStyle(active ? .white.opacity(0.86) : Color.secondary)
             }
-            .padding(.horizontal,10).frame(height:36)
+            .padding(.horizontal,10).frame(height:32)
             .foregroundStyle(active ? Color.white : .primary)
             .background(active ? Color.accentColor : .clear,in:RoundedRectangle(cornerRadius:8))
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
     var sidebar: some View {
-        VStack(alignment:.leading,spacing:5) {
+        VStack(alignment:.leading,spacing:3) {
             HStack(spacing:10) {
                 Image(systemName:"externaldrive.fill").foregroundStyle(.white)
                     .font(.system(size:18)).frame(width:34,height:34)
                     .background(LinearGradient(colors:[.teal,.blue],startPoint:.topLeading,endPoint:.bottomTrailing),
                                 in:RoundedRectangle(cornerRadius:10))
                 Text("Dev Sweep").font(.system(size:19,weight:.semibold,design:.rounded))
-            }.padding(.leading,8).padding(.bottom,23)
+            }.padding(.leading,8).padding(.bottom,12)
             entry(nil)
-            Text("Categories").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                .padding(.leading,11).padding(.top,15).padding(.bottom,3)
-            ForEach(Group.allCases) { kind in entry(kind) }
+            Text("On this Mac").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .padding(.leading,11).padding(.top,10)
+            entry(.modules)
+            entry(.temp)
+            entry(.system)
+            entry(.developer)
+            Text("Docker Desktop").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .padding(.leading,11).padding(.top,10)
+            entry(.cache)
+            entry(.containers)
+            entry(.images)
+            entry(.volumes)
             Spacer()
             VStack(alignment:.leading,spacing:5) {
                 Label("Mac storage",systemImage:"internaldrive").foregroundStyle(.secondary).font(.callout)
@@ -368,6 +447,8 @@ struct Dashboard: View {
                 Text(model.filter?.rawValue ?? "Storage review").font(.system(size:25,weight:.semibold))
                 if model.busy {
                     Text(model.status).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                } else if let group = model.filter, let total = model.report.dockerTotals[group] {
+                    Text("\(items.count) of \(total) eligible · \(human(items.bytes)) estimated").foregroundStyle(.secondary)
                 } else if model.filter == .developer {
                     Text("\(human(items.bytes)) available for review · read-only sizes excluded").foregroundStyle(.secondary)
                 } else {
@@ -379,6 +460,38 @@ struct Dashboard: View {
             Button { model.refresh() } label: { Label("Rescan",systemImage:"arrow.clockwise") }
                 .keyboardShortcut("r",modifiers:.command).disabled(model.busy || !model.measuring.isEmpty)
         }.padding(inset)
+    }
+
+    func dockerList(_ kind: Group) -> some View {
+        let all = model.report.group(kind)
+        let query = dockerSearch.trimmingCharacters(in:.whitespacesAndNewlines)
+        let visible = all.filter {
+            (kind != .volumes || !hideEmpty || $0.size > 0) &&
+            (query.isEmpty || [$0.title,$0.detail,$0.key].contains { $0.localizedCaseInsensitiveContains(query) })
+        }
+        return VStack(alignment:.leading,spacing:12) {
+            Label(kind.explanation(model.opts),systemImage:kind == .volumes ? "exclamationmark.triangle" : "info.circle")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            if all.isEmpty {
+                Text("No eligible items to review.").font(.headline).padding(.vertical,16)
+            } else {
+                HStack(spacing:12) {
+                    TextField(kind == .images ? "Search by image name, tag or ID" : "Search by volume name or project",text:$dockerSearch)
+                        .textFieldStyle(.roundedBorder)
+                    if kind == .volumes {
+                        Toggle("Hide empty (\(all.filter { $0.size == 0 }.count))",isOn:$hideEmpty).toggleStyle(.checkbox)
+                    }
+                }
+                HStack {
+                    Text("\(visible.count) shown · \(human(visible.bytes))").foregroundStyle(.secondary)
+                    Spacer()
+                    Text(kind == .images ? "Unique size" : "Data size").fontWeight(.medium)
+                }.font(.callout).padding(.horizontal,14)
+                if visible.isEmpty {
+                    Text("No matches. Your selections are unchanged.").foregroundStyle(.secondary)
+                } else { rows(visible) }
+            }
+        }
     }
 
     @ViewBuilder func section(_ kind: Group) -> some View {
@@ -508,8 +621,9 @@ struct Dashboard: View {
                     }
                     if entry.path == DeveloperLocations.live.dockerDisk {
                         HStack(spacing:16) {
-                            Button("Review build cache") { model.openCategory(.cache) }
-                            Button("Review containers") { model.openCategory(.containers) }
+                            ForEach([Group.images,.volumes,.containers,.cache]) { kind in
+                                Button(kind.rawValue) { model.openCategory(kind) }
+                            }
                         }.buttonStyle(.link)
                     }
                 }.help(shortPath(entry.path))
@@ -540,7 +654,12 @@ struct Dashboard: View {
                             Text(model.measuring).foregroundStyle(.secondary)
                         }
                     }
-                    if model.filter == .developer {
+                    if model.filter == nil {
+                        StorageOverview(report:model.report)
+                    }
+                    if let kind = model.filter, kind.isDockerStorage {
+                        dockerList(kind)
+                    } else if model.filter == .developer {
                         section(.developer)
                         if !model.report.usage.isEmpty { readOnlyStorage }
                         if model.developerReady && model.report.group(.developer).isEmpty {
@@ -560,7 +679,7 @@ struct Dashboard: View {
                         }
                     }
                 }.padding(.horizontal,inset).padding(.bottom,20)
-            }.onChange(of:model.filter) { _ in proxy.scrollTo("top",anchor:.top) }
+            }.onChange(of:model.filter) { _ in dockerSearch = ""; hideEmpty = false; proxy.scrollTo("top",anchor:.top) }
         }
     }
     var footer: some View {
@@ -569,7 +688,7 @@ struct Dashboard: View {
             VStack(alignment:.leading,spacing:3) {
                 Text(chosen.isEmpty ? "Nothing selected" : "\(chosen.count) selected · \(human(chosen.bytes))")
                     .fontWeight(.semibold).monospacedDigit()
-                Text(model.filter == .developer ? "Only checked items will be reviewed." : "Docker images and volumes stay in place.").font(.caption).foregroundStyle(.secondary)
+                Text(chosen.isEmpty ? "Select items to estimate savings." : "Estimated savings across all categories.").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             if !chosen.isEmpty { Button("Clear selection") { model.selected.removeAll() }.buttonStyle(.plain) }
@@ -596,7 +715,7 @@ struct Dashboard: View {
         }.frame(minWidth:820,minHeight:535)
             .sheet(isPresented:$showOptions) { OptionsView(edited:model.opts,save:model.save) }
             .sheet(isPresented:$showReview) {
-                ReviewView(items:model.choices,settings:model.opts) { model.refresh(removing:$0,confirmedImpact:$1) }
+                ReviewView(items:model.choices,settings:model.opts) { model.refresh(removing:$0,confirmedImpact:$1,confirmedVolumes:$2) }
             }
             .sheet(isPresented:$showIssues) {
                 VStack(alignment:.leading,spacing:16) {

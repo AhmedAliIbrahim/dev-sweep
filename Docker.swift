@@ -12,7 +12,7 @@ func desktop(_ method: String, _ path: String) throws -> Data {
     let output: Data
     do {
         output = try run("/usr/bin/curl", ["-q","--silent","--noproxy","*","--connect-timeout","3",
-                     "--max-time",method == "GET" ? "45" : "600","--unix-socket",socket,
+                     "--max-time",method == "GET" ? (path.contains("type=volume") ? "120" : "45") : "600","--unix-socket",socket,
                      "--request",method,"--write-out","%{http_code}","http://localhost/v1.47" + path])
     } catch {
         throw Problem(method == "GET" ? "Cannot reach Docker Desktop. Check that it is running." :

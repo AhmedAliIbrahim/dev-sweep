@@ -25,6 +25,8 @@ enum Group: String, CaseIterable, Identifiable {
     case cache = "Build cache", modules = "Node modules", containers = "Containers", temp = "Temporary files"
     case system = "System Cleanup"
     case developer = "Developer storage"
+    case images = "Docker images", volumes = "Docker volumes"
+    var isDockerStorage: Bool { self == .images || self == .volumes }
     var id: String { rawValue }
 }
 struct Options {
@@ -62,6 +64,8 @@ struct Report {
     var items = [Item]()
     var notes = [String]()
     var usage = [Measurement]()
+    var dockerTotals = [Group:Int]()
+    var capacity = (try? fm.attributesOfFileSystem(forPath:home)[.systemSize] as? NSNumber)?.int64Value ?? 0
     var free = freeBytes()
     func group(_ kind: Group) -> [Item] { items.filter { $0.group == kind } }
 }

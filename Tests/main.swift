@@ -158,5 +158,6 @@ do {
     try managedFixtures()
     try ollamaFixtures()
     try dockerFixtures()
+    try dockerStorageFixtures()
     print("\(checks) checks passed")
 } catch { print("Error: \(error)"); exit(1) }
